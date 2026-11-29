@@ -28,6 +28,7 @@ import asyncio
 import json
 import logging
 import posixpath
+import time
 from datetime import datetime, timedelta
 
 import httpx
@@ -79,6 +80,20 @@ def pikpak_unavailable() -> tuple[str, float] | None:
     why = st.get("login_block_reason") or ""
     reason = f"PikPak 登入冷卻中(約剩 {minutes} 分鐘)" + (f":{why}" if why else "")
     return reason, secs
+
+
+# PikPak's answer once the account's monthly *download* traffic is spent
+# ("Downstream Traffic 4 T has exceeded the limit 4 T"). Like a login
+# cooldown it is account-wide: every file fails the same way until the
+# allowance resets, so retrying row by row only burns each row's attempts
+# and hammers PikPak (2026-11-29: ~600 link requests in 5 minutes, after
+# which PikPak rejected the captcha token and throttled the login itself).
+_TRAFFIC_EXHAUSTED_MARKERS = ("downstream traffic", "exceeded the limit")
+
+
+def is_traffic_exhausted(exc: BaseException | str) -> bool:
+    text = str(exc).lower()
+    return all(m in text for m in _TRAFFIC_EXHAUSTED_MARKERS)
 
 
 class Paused(Exception):  # noqa: N818 — control flow, not an error
@@ -158,6 +173,15 @@ class GDriveTransferQueue:
         self._scans: dict[int, asyncio.Task] = {}
         self._job_locks: dict[int, asyncio.Lock] = {}
         self._scan_lock = asyncio.Lock()
+        # monotonic deadline; >now while PikPak download traffic is spent.
+        # In memory on purpose: a restart costs one probe row, no more.
+        self._traffic_hold_until = 0.0
+
+    def traffic_hold_seconds(self) -> float:
+        return max(0.0, self._traffic_hold_until - time.monotonic())
+
+    def _clear_traffic_hold(self) -> None:
+        self._traffic_hold_until = 0.0
 
     # ---------- lifecycle ----------
 
@@ -422,6 +446,16 @@ class GDriveTransferQueue:
                     except TimeoutError:
                         pass
                     continue
+                held = self.traffic_hold_seconds()
+                if held > 0:
+                    # Download traffic is spent: nothing can stream. Sleep
+                    # the hold out; afterwards one row probes whether the
+                    # allowance has reset (and re-arms the hold if not).
+                    try:
+                        await asyncio.wait_for(self._stop.wait(), timeout=min(600.0, held + 1))
+                    except TimeoutError:
+                        pass
+                    continue
                 policy = await gdrive_policy.load()
                 now = gdrive_policy.now_local()
                 reason = policy.block_reason(now)
@@ -540,6 +574,8 @@ class GDriveTransferQueue:
         except PikPakError as exc:
             if any(m in str(exc) for m in _PIKPAK_UNAVAILABLE_MARKERS):
                 await self._park(rid, "PikPak 尚未登入,登入後自動繼續", 600.0)
+            elif await self._park_if_account_wide(rid, exc):
+                pass
             else:
                 logger.warning("gdrive transfer %s PikPak error: %s", rid, exc)
                 await self._fail_or_retry(rid, f"PikPak 錯誤: {exc}")
@@ -551,8 +587,9 @@ class GDriveTransferQueue:
                 await gdrive_accounts.set_error(aid, str(exc))
             await self._fail(rid, f"帳號無法使用: {exc}(重新授權後按重試)")
         except Exception as exc:  # noqa: BLE001
-            logger.warning("gdrive transfer %s failed: %s", rid, exc)
-            await self._fail_or_retry(rid, str(exc) or exc.__class__.__name__)
+            if not await self._park_if_account_wide(rid, exc):
+                logger.warning("gdrive transfer %s failed: %s", rid, exc)
+                await self._fail_or_retry(rid, str(exc) or exc.__class__.__name__)
         finally:
             self._inflight.discard(rid)
             self._wakeup.set()
@@ -765,6 +802,31 @@ class GDriveTransferQueue:
             await session.commit()
         studio_index.invalidate()
 
+    async def _park_if_account_wide(self, rid: int, exc: BaseException) -> bool:
+        """Park (no attempt counted) when the failure is PikPak-account-wide.
+
+        Two cases reach here as plain errors rather than typed ones:
+        download traffic spent, and a login cooldown that *began* during
+        this very call (the row that triggered the failed re-login gets the
+        raw PikPak error, not PikPakLoginBlocked). Neither is the file's
+        fault, so neither may eat its retries. Returns True when parked.
+        """
+        if is_traffic_exhausted(exc):
+            hold = float(max(60, settings.gdrive_traffic_hold_seconds))
+            if self.traffic_hold_seconds() <= 0:
+                logger.warning(
+                    "PikPak download traffic exhausted; holding the Drive queue %.0f min",
+                    hold / 60,
+                )
+            self._traffic_hold_until = time.monotonic() + hold
+            await self._park(rid, "PikPak 下載流量已用盡,流量重置後自動繼續", hold)
+            return True
+        blocked = pikpak_unavailable()
+        if blocked is not None:
+            await self._park(rid, "PikPak 登入冷卻中,冷卻結束後自動繼續", blocked[1] + 30.0)
+            return True
+        return False
+
     async def _park(self, rid: int, reason: str, wait_seconds: float) -> None:
         async with SessionLocal() as session:
             await session.execute(
@@ -918,6 +980,8 @@ class GDriveTransferQueue:
                     .values(status="transferring", finished_at=None, message="重試中")
                 )
             await session.commit()
+        if n:
+            self._clear_traffic_hold()  # an explicit retry may probe right away
         self.notify()
         return n
 
@@ -936,6 +1000,7 @@ class GDriveTransferQueue:
                 job.status = "transferring"
                 job.finished_at = None
             await session.commit()
+        self._clear_traffic_hold()  # an explicit retry may probe right away
         self.notify()
         return True
 
@@ -993,6 +1058,7 @@ class GDriveTransferQueue:
             "concurrency": settings.gdrive_transfer_concurrency,
             "policy": policy.to_public(),
             "pikpak_blocked_reason": (pikpak_unavailable() or ("", 0))[0],
+            "traffic_hold_seconds": int(self.traffic_hold_seconds()),
         }
 
 

@@ -450,3 +450,94 @@ def test_login_cooldown_raises_typed_error_with_remaining():
         svc._raise_if_login_blocked(explicit=False)
     assert isinstance(ei.value, PikPakError)
     assert 0 < ei.value.remaining <= 1800
+
+
+_TRAFFIC_ERR = (
+    '{"title":"Downstream Traffic 4 T has exceeded the limit 4 T",'
+    '"description":"This transfer traffic is much higher than normal usage."}'
+)
+
+
+def test_is_traffic_exhausted_matches_only_the_traffic_error():
+    assert gt.is_traffic_exhausted(Exception(_TRAFFIC_ERR))
+    assert gt.is_traffic_exhausted("PikPak 錯誤: " + _TRAFFIC_ERR)
+    assert not gt.is_traffic_exhausted(Exception("File or folder is not found"))
+    assert not gt.is_traffic_exhausted(Exception("Verification code is invalid"))
+    assert not gt.is_traffic_exhausted(Exception("Storage space is not enough"))
+
+
+@pytest.mark.parametrize("wrap", [False, True])
+async def test_traffic_exhausted_parks_and_holds_queue(env, monkeypatch, wrap):
+    from app.services.pikpak import PikPakError
+
+    async def spent(fid):
+        raise (PikPakError(_TRAFFIC_ERR) if wrap else Exception(_TRAFFIC_ERR))
+
+    monkeypatch.setattr(gt.pikpak_service, "file_links", spent)
+    monkeypatch.setattr(gt.pikpak_service, "status", lambda: {"login_cooldown_seconds": 0})
+    monkeypatch.setattr(settings, "gdrive_transfer_max_attempts", 1)  # would fail at once otherwise
+    monkeypatch.setattr(settings, "gdrive_traffic_hold_seconds", 7200)
+    q = gt.GDriveTransferQueue()
+    assert q.traffic_hold_seconds() == 0
+    await _run(q, env.ids.transfer)
+
+    async with env.maker() as s:
+        tr = await s.get(GDriveTransfer, env.ids.transfer)
+        job = await s.get(GDriveJob, env.ids.job)
+    assert tr.status == "pending" and tr.attempts == 0
+    assert "流量" in tr.message and tr.session_uri  # resumable session kept
+    assert 7000 < (tr.next_retry_at - datetime.utcnow()).total_seconds() <= 7200
+    assert job.status == "transferring" and env.sent == [] and env.trashed == []
+    assert 7000 < q.traffic_hold_seconds() <= 7200
+    assert (await q.status())["traffic_hold_seconds"] > 7000
+
+
+async def test_explicit_retry_clears_traffic_hold(env, monkeypatch):
+    q = gt.GDriveTransferQueue()
+    q._traffic_hold_until = gt.time.monotonic() + 3600
+    async with env.maker() as s:
+        tr = await s.get(GDriveTransfer, env.ids.transfer)
+        tr.status = "failed"
+        await s.commit()
+    assert await q.retry(env.ids.transfer)
+    assert q.traffic_hold_seconds() == 0
+
+
+async def test_login_failure_inside_the_call_parks_without_burning_attempts(env, monkeypatch):
+    # The row whose request triggered the failed re-login gets PikPak's raw
+    # error, not PikPakLoginBlocked — but the cooldown is on by then.
+    state = {"cool": 0}
+
+    async def relogin_fails(fid):
+        state["cool"] = 1800
+        raise Exception("Aborted - Your operation is too frequent, please try again later")
+
+    monkeypatch.setattr(gt.pikpak_service, "file_links", relogin_fails)
+    monkeypatch.setattr(
+        gt.pikpak_service, "status",
+        lambda: {"login_cooldown_seconds": state["cool"], "login_block_reason": "too frequent"},
+    )
+    monkeypatch.setattr(settings, "gdrive_transfer_max_attempts", 1)
+    q = gt.GDriveTransferQueue()
+    await _run(q, env.ids.transfer)
+
+    async with env.maker() as s:
+        tr = await s.get(GDriveTransfer, env.ids.transfer)
+    assert tr.status == "pending" and tr.attempts == 0
+    assert "冷卻" in tr.message
+    assert (tr.next_retry_at - datetime.utcnow()).total_seconds() > 1700
+    assert q.traffic_hold_seconds() == 0
+
+
+async def test_ordinary_failure_still_counts_an_attempt(env, monkeypatch):
+    async def gone(fid):
+        raise Exception("File or folder is not found")
+
+    monkeypatch.setattr(gt.pikpak_service, "file_links", gone)
+    monkeypatch.setattr(gt.pikpak_service, "status", lambda: {"login_cooldown_seconds": 0})
+    q = gt.GDriveTransferQueue()
+    await _run(q, env.ids.transfer)
+    async with env.maker() as s:
+        tr = await s.get(GDriveTransfer, env.ids.transfer)
+    assert tr.status == "pending" and tr.attempts == 1
+    assert q.traffic_hold_seconds() == 0

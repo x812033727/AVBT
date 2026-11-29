@@ -330,6 +330,8 @@ class Settings(BaseSettings):
     gdrive_chunk_mb: int = 32
     gdrive_transfer_max_attempts: int = 5
     gdrive_transfer_retry_base_seconds: int = 120
+    # PikPak 下載流量用盡時整個搬移佇列停多久再放一列去探測(秒)。
+    gdrive_traffic_hold_seconds: int = 21600
     # Google 每帳號每日上傳上限 750 GB;留一點餘裕。
     gdrive_account_daily_limit_gb: float = 740.0
     # 「每日」流量預算與允許時段用的時區。

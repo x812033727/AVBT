@@ -478,6 +478,60 @@ async def test_finalize_retry_skips_still_downloading_task(tmp_path, monkeypatch
     await engine.dispose()
 
 
+async def test_finalize_retry_defers_code_with_inflight_sibling(
+    tmp_path, monkeypatch, caplog
+):
+    """A finished row must not finalize while ANOTHER task for the same
+    code is still downloading: run_finalize resolves the folder by code
+    and would trash the running sibling's (empty-listing) wrapper. Live
+    2026-12-01: NHDTB-870 replacement magnet landed first, its finalize
+    trashed the original task's in-flight wrapper."""
+    now = datetime.utcnow()
+    engine, maker = await _retry_db(tmp_path, monkeypatch, [
+        # original magnet, still RUNNING (Collecting-orphan shape)
+        OfflineTaskLog(code="NHDTB-870", magnet="m1", task_id="t-orig",
+                       archived=False, finalized=False,
+                       created_at=now - timedelta(hours=4)),
+        # replacement magnet, landed + archived
+        OfflineTaskLog(code="NHDTB-870", magnet="m2", task_id="t-alt",
+                       archived=True, archived_at=now, finalized=False,
+                       created_at=now - timedelta(hours=1)),
+        OfflineTaskLog(code="MIDV-002", magnet="m", task_id="t-done",
+                       archived=True, archived_at=now, finalized=False,
+                       created_at=now - timedelta(hours=1)),
+    ])
+
+    calls = []
+
+    async def fake_run_finalize(svc, code, *, folder_id=None, **_kw):
+        calls.append(code)
+        return {"errors": 0}
+
+    active_ids = {"t-orig"}
+
+    async def active():
+        return set(active_ids)
+
+    monkeypatch.setattr(fin, "run_finalize", fake_run_finalize)
+    monkeypatch.setattr(arch, "_active_task_ids", active)
+    with caplog.at_level("INFO", logger="app.services.archiver"):
+        assert await arch._finalize_retry_pass() == 1
+    assert calls == ["MIDV-002"]
+    assert any("sibling_inflight=1" in r.getMessage() for r in caplog.records)
+
+    async with maker() as s:
+        rows = {r.task_id: r for r in (await s.execute(select(OfflineTaskLog))).scalars()}
+    assert rows["t-alt"].finalized is False
+    assert rows["t-orig"].finalized is False
+
+    # Sibling task gone (finished / deleted) → the code finalizes normally.
+    active_ids.clear()
+    calls.clear()
+    assert await arch._finalize_retry_pass() >= 1
+    assert "NHDTB-870" in calls
+    await engine.dispose()
+
+
 async def test_finalize_retry_fails_closed_without_task_list(tmp_path, monkeypatch):
     now = datetime.utcnow()
     engine, _maker = await _retry_db(tmp_path, monkeypatch, [

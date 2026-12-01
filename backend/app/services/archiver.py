@@ -1253,7 +1253,9 @@ async def _finalize_retry_pass() -> int:
             time.monotonic() - started, stats["tasklist"],
             stats["presence"], stats["rows"],
             pikpak_service.api_call_total - calls_before,
-            f" aborted={stats['aborted']}" if stats["aborted"] else "",
+            (f" sibling_inflight={stats['sibling']}"
+             if stats.get("sibling") else "")
+            + (f" aborted={stats['aborted']}" if stats["aborted"] else ""),
         )
     return done
 
@@ -1325,17 +1327,47 @@ async def _finalize_retry_pass_inner(stats: dict) -> int:
         # stop that re-listing; it only works if it gates the refresh too.
         now = datetime.utcnow()
         _prune_finalize_attempts(now)
+        # Sibling guard. ``run_finalize`` resolves its folder by CODE, so
+        # a finished row can land on the wrapper of ANOTHER task for the
+        # same code that is still downloading (a parallel replacement
+        # magnet, force=true). That wrapper lists empty or half-full —
+        # in-flight files are invisible to the listing — and is long
+        # move-settled, so finalize trashes it as an evacuated/empty
+        # shell and the running task loses its target (live 2026-12-01:
+        # NHDTB-870 / NHDTB-90603, original wrappers trashed by the
+        # replacement row's finalize while the originals were RUNNING).
+        # The per-row task check below cannot see this: the finished
+        # row's own task is gone. Defer every row whose code still has
+        # any in-flight task; it finalizes once that task ends or is
+        # deleted.
+        busy_codes: set[str] = set()
+        if active:
+            busy_codes = {
+                code for (code,) in (
+                    await session.execute(
+                        select(OfflineTaskLog.code).where(
+                            OfflineTaskLog.task_id.in_(active),
+                            OfflineTaskLog.code != "",
+                        )
+                    )
+                ).all()
+            }
         candidates = []
         cooling = 0
+        sibling = 0
         for row in rows:
             if row.task_id and row.task_id in active:
                 continue  # still downloading — try again next pass
+            if row.code in busy_codes:
+                sibling += 1
+                continue  # same-code task still downloading — see above
             if _finalize_in_cooldown(row.id, now):
                 cooling += 1
                 continue  # failed recently — let its backoff expire first
             candidates.append(row)
         stats["candidates"] = len(candidates)
         stats["cooling"] = cooling
+        stats["sibling"] = sibling
         if not candidates:
             return 0
         # Both the presence-path folder fallback and the flattened check

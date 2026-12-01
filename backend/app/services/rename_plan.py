@@ -170,6 +170,24 @@ _QUALITY_PART_GLUE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Tag tail hanging off an explicit ``PART<n>`` marker
+# (``sivr00530.part2_8K_restored``): the end-anchored code+marker match
+# needs the marker to END the stem, and _DUP_SUFFIX_RE only clears tags
+# it knows — one unknown token (``restored`` = AI-upscale label) kept the
+# whole tail, so each part canonicalised to itself, the pair was never
+# read as a part set, and the same-code winner dedupe was free to trash
+# the smaller part (live 2026-12-01, SIVR-530; same vector as the
+# ``_N_HQ`` loss). Anchored on PART<n> on purpose: a markerless
+# ``CODE_8K_restored`` is NOT touched here, so this rule can only turn
+# would-be "duplicates" into parts, never widen a size contest. Only
+# listed tokens count as a tail — free text after PART<n> is title.
+_PART_TAG_TAIL_RE = re.compile(
+    r"(PART\d{1,2})"
+    r"(?:[-_. ]+(?:HD|FHD|UHD|SD|4KS|4K|2K|8K|720P|1080P|2160P|4320P|HQ"
+    r"|RESTORED))+[-_ ]*$",
+    re.IGNORECASE,
+)
+
 # Some releases glue a literal extension token onto the stem without a
 # dot (``HUNTA578AMP4.mp4`` = HUNTA-578 disc A + "MP4"). Only a token
 # fused directly onto an alphanumeric survives the real-extension strip
@@ -240,6 +258,7 @@ def _canonical_video_name(name: str) -> str:
                 stem = re.sub(rf"[-_ ]{re.escape(label)}$", "", stem,
                               flags=re.IGNORECASE)
         stem = _QUALITY_PART_GLUE_RE.sub(r"_\1", stem)
+        stem = _PART_TAG_TAIL_RE.sub(r"\1", stem)
         # ``DVDMS-445A..mp4``-style doubled dots leave a trailing ``.``
         # after the extension strip; it hides the code from the
         # end-anchored match below and never carries meaning by itself.

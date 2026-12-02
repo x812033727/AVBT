@@ -59,6 +59,29 @@ _EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,5}$")
 # PA0+6-digit unhyphenated shape (opus review of the allowlist).
 _SPLIT_RE = re.compile(r"(\d{0,4}[A-Z]{2,8})(\d{2,6})$", re.IGNORECASE)
 _PREFIX_RE = re.compile(rf"^(\d{{1,4}})({_LABEL_RE}-\d{{2,6}})$")
+# Underscore-separated codes (``EKDV_511.ISO``, ``NITR_339.iso`` — one
+# uploader's disc-image naming, live 2026-12-02): ``_`` is never a
+# label/number separator for ``_CODE_RE`` because it is the PART
+# separator (``ABP-123_1``), so those names parsed to None and the
+# 4GB images sat loose in their series folder, invisible to presence,
+# /container-only and series_junk alike. Used ONLY as a fallback when
+# the normal scan finds nothing — a name that parses today keeps its
+# verdict byte-for-byte (``SSIS-123_FHD_1080`` must not become
+# FHD-1080 through last-match-wins). The label must also START the
+# underscore run: in ``Captain_Atom_012_(2012).cbr`` every word is
+# ``_``-joined, and reading ``Atom_012`` as ATOM-012 mints a ghost.
+_UNDERSCORE_SEP_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(\d{0,4}[A-Za-z]{2,8})_(\d{2,6})(?![0-9])"
+)
+
+
+def _scan_codes(pattern: re.Pattern[str], stem: str) -> list[str]:
+    """Every code-like substring of *stem*; when there is none, retry
+    with ``LABEL_NNN`` read as ``LABEL-NNN`` (see _UNDERSCORE_SEP_RE)."""
+    matches = pattern.findall(stem)
+    if matches or "_" not in stem:
+        return matches
+    return pattern.findall(_UNDERSCORE_SEP_RE.sub(r"\1-\2", stem))
 
 # Numeric prefixes (300MIUM, 259LUXU, 200GANA, …) are ALWAYS stripped
 # from the canonical code: JavBus catalogs these without the prefix —
@@ -302,7 +325,7 @@ def extract_jav_code(name: str) -> str | None:
         return None
     stem = _strip_site_noise(name)
     stem = _EXT_RE.sub("", stem)
-    matches = _CODE_RE.findall(stem)
+    matches = _scan_codes(_CODE_RE, stem)
     if not matches:
         return None
     raw = matches[-1].upper()
@@ -344,7 +367,7 @@ def extract_jav_code_full(name: str) -> str | None:
         return None
     stem = _strip_site_noise(name)
     stem = _EXT_RE.sub("", stem)
-    matches = _CODE_RE_FULL.findall(stem)
+    matches = _scan_codes(_CODE_RE_FULL, stem)
     if not matches:
         return None
     raw = matches[-1].upper()

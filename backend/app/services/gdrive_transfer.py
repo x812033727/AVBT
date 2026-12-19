@@ -17,9 +17,13 @@ Flow:
    kept, and resumes later from the same byte.
 3. Finished + size-verified files get a ``GDriveLocation`` row and (for
    videos) an anyone-with-link permission for the embedded player.
-4. When every file of a job is done, the PikPak source leaves are
-   trashed (if ``delete_source``) and the indexes refreshed. Any failure
-   leaves the job ``partial`` and the source untouched.
+4. Source cleanup (``delete_source`` jobs) is per file: right after a
+   file is done, its Drive copy is re-fetched and must exist, not be
+   trashed and have exactly the PikPak size — only then is that one
+   PikPak file trashed. A code-level leaf folder follows once every file
+   under it is trashed. A background sweep retries failed trashes and
+   picks up files that finished before this existed. A file whose Drive
+   copy fails verification is never trashed.
 """
 
 from __future__ import annotations
@@ -146,6 +150,28 @@ def retry_delay(attempts: int, base: int) -> int:
     return max(1, base) * (2 ** max(0, attempts - 1))
 
 
+def drive_copy_problem(meta: dict | None, expected_size: int) -> str | None:
+    """Why a Drive file is NOT a safe replacement for its PikPak source,
+    or ``None`` when it is. Deliberately strict: a missing/zero ``size``
+    fails (an unknown size is not a verified size)."""
+    if not meta or not meta.get("id"):
+        return "Drive 上找不到檔案"
+    if meta.get("trashed"):
+        return "Drive 上的檔案在垃圾桶"
+    try:
+        got = int(meta.get("size") or 0)
+    except (TypeError, ValueError):
+        got = 0
+    if got <= 0:
+        return "Drive 沒有回報檔案大小"
+    if expected_size <= 0 or got != expected_size:
+        return f"大小不符(Drive {got} ≠ PikPak {expected_size})"
+    return None
+
+
+_SOURCE_PENDING = ("", "trash_failed")
+
+
 # ---------------------------------------------------------------------------
 
 
@@ -158,6 +184,8 @@ class GDriveTransferQueue:
         self._scans: dict[int, asyncio.Task] = {}
         self._job_locks: dict[int, asyncio.Lock] = {}
         self._scan_lock = asyncio.Lock()
+        self._sweep_task: asyncio.Task | None = None
+        self._source_lock = asyncio.Lock()
 
     # ---------- lifecycle ----------
 
@@ -179,11 +207,20 @@ class GDriveTransferQueue:
             self._task = supervise(
                 self._loop, "gdrive-transfer", should_restart=lambda: not self._stop.is_set()
             )
+        if settings.gdrive_source_sweep_minutes > 0 and (
+            self._sweep_task is None or self._sweep_task.done()
+        ):
+            self._sweep_task = supervise(
+                self._sweep_loop, "gdrive-source-sweep",
+                should_restart=lambda: not self._stop.is_set(),
+            )
 
     async def stop(self) -> None:
         self._stop.set()
         self._wakeup.set()
-        tasks = [t for t in (self._task, *self._scans.values()) if t is not None]
+        tasks = [
+            t for t in (self._task, self._sweep_task, *self._scans.values()) if t is not None
+        ]
         for t in tasks:
             t.cancel()
         for t in tasks:
@@ -192,6 +229,7 @@ class GDriveTransferQueue:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
         self._task = None
+        self._sweep_task = None
         self._scans.clear()
         await gdrive_client.aclose()
 
@@ -504,6 +542,7 @@ class GDriveTransferQueue:
 
     async def _run_one(self, rid: int) -> None:
         job_id = 0
+        uploaded = False
         try:
             async with SessionLocal() as session:
                 row = await session.get(GDriveTransfer, rid)
@@ -511,6 +550,7 @@ class GDriveTransferQueue:
                     return
                 job_id = row.job_id
             await self._upload(rid)
+            uploaded = True
         except Paused as p:
             await self._park(rid, p.reason, p.wait_seconds)
         except Cancelled:
@@ -556,6 +596,13 @@ class GDriveTransferQueue:
         finally:
             self._inflight.discard(rid)
             self._wakeup.set()
+            if uploaded:
+                # Outside the upload try on purpose: a trash problem must
+                # never send a finished file back to pending (re-upload).
+                try:
+                    await self.trash_done_sources(rids=[rid])
+                except Exception as exc:  # noqa: BLE001 — sweep retries later
+                    logger.warning("gdrive transfer %s: source cleanup failed: %s", rid, exc)
             if job_id:
                 await self._maybe_finish_job(job_id)
 
@@ -849,31 +896,225 @@ class GDriveTransferQueue:
             webhook_queue.enqueue_nowait(msg, event="gdrive_done")
 
     async def trash_source(self, job_id: int) -> bool:
-        """Trash every PikPak leaf of a fully-done job. Safe to re-run."""
+        """Finish the source cleanup of a fully-done job: trash (after
+        Drive verification) whatever file the per-file path hasn't yet.
+        ``True`` only when every file of the job is trashed. Safe to re-run
+        — already-trashed files are never sent to PikPak again."""
         async with SessionLocal() as session:
             job = await session.get(GDriveJob, job_id)
             if job is None or job.status != "done":
                 return False
-            rows = (
+            todo = (
                 await session.execute(
-                    select(GDriveTransfer.source_leaf_id, GDriveTransfer.code, GDriveTransfer.status)
-                    .where(GDriveTransfer.job_id == job_id)
+                    select(GDriveTransfer.id).where(
+                        GDriveTransfer.job_id == job_id,
+                        GDriveTransfer.status == "done",
+                        GDriveTransfer.source_state.in_(_SOURCE_PENDING),
+                    )
+                )
+            ).scalars().all()
+        if todo:
+            await self.trash_done_sources(rids=list(todo), require_delete_source=False)
+        async with SessionLocal() as session:
+            left = (
+                await session.execute(
+                    select(GDriveTransfer.source_state, func.count())
+                    .where(GDriveTransfer.job_id == job_id, GDriveTransfer.source_state != "trashed")
+                    .group_by(GDriveTransfer.source_state)
                 )
             ).all()
-        if any(st != "done" for _, _, st in rows):
-            return False
-        leaf_ids = sorted({leaf for leaf, _, _ in rows if leaf})
-        codes = sorted({c for _, c, _ in rows if c})
-        try:
-            for i in range(0, len(leaf_ids), 100):
-                await pikpak_service.trash_files(leaf_ids[i : i + 100])
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("gdrive job %s: PikPak trash failed: %s", job_id, exc)
-            await self._set_job(job_id, source_state="trash_failed", message=f"PikPak 原檔刪除失敗: {exc}")
+        if left:
+            n = sum(c for _, c in left)
+            bad = sum(c for st, c in left if st == "verify_failed")
+            why = f"{bad} 個檔案 Drive 驗證不通過,原檔保留" if bad else "刪除失敗,稍後自動重試"
+            await self._set_job(
+                job_id, source_state="trash_failed", message=f"{n} 個 PikPak 原檔未刪除:{why}"
+            )
             return False
         await self._set_job(job_id, source_state="trashed", message="PikPak 原檔已丟垃圾桶")
+        return True
+
+    # ---------- per-file source cleanup ----------
+
+    async def _sweep_loop(self) -> None:
+        logger.info("gdrive source sweep started")
+        while not self._stop.is_set():
+            try:
+                res = await self.trash_done_sources(limit=max(1, settings.gdrive_source_sweep_batch))
+                if res.get("trashed") or res.get("verify_failed") or res.get("trash_failed"):
+                    logger.info("gdrive source sweep: %s", res)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("gdrive source sweep hiccup: %s", exc)
+            try:
+                await asyncio.wait_for(
+                    self._stop.wait(), timeout=max(60.0, settings.gdrive_source_sweep_minutes * 60.0)
+                )
+            except TimeoutError:
+                pass
+
+    async def trash_done_sources(
+        self,
+        *,
+        rids: list[int] | None = None,
+        limit: int = 100,
+        dry_run: bool = False,
+        require_delete_source: bool = True,
+    ) -> dict:
+        """Trash the PikPak source of done transfers — one file at a time,
+        each only after its Drive copy is re-fetched and checked
+        (``drive_copy_problem``). ``rids`` limits to those rows; otherwise
+        the oldest ``limit`` candidates. ``dry_run`` verifies and reports
+        without touching PikPak or the DB."""
+        out = {
+            "checked": 0, "verified": 0, "verified_bytes": 0, "trashed": 0,
+            "trashed_bytes": 0, "verify_failed": 0, "trash_failed": 0,
+            "errors": 0, "leaves_trashed": 0, "skipped": "",
+        }
+        blocked = pikpak_unavailable()
+        if blocked is not None and not dry_run:
+            out["skipped"] = blocked[0]
+            return out
+        async with self._source_lock:
+            async with SessionLocal() as session:
+                q = (
+                    select(
+                        GDriveTransfer.id, GDriveTransfer.account_id, GDriveTransfer.drive_file_id,
+                        GDriveTransfer.pikpak_file_id, GDriveTransfer.pikpak_size,
+                        GDriveTransfer.source_leaf_id, GDriveTransfer.code,
+                    )
+                    .join(GDriveJob, GDriveJob.id == GDriveTransfer.job_id)
+                    .where(
+                        GDriveTransfer.status == "done",
+                        GDriveTransfer.source_state.in_(_SOURCE_PENDING),
+                    )
+                    .order_by(GDriveTransfer.id.asc())
+                )
+                if require_delete_source:
+                    q = q.where(GDriveJob.delete_source.is_(True))
+                if rids is not None:
+                    q = q.where(GDriveTransfer.id.in_(rids))
+                else:
+                    q = q.limit(max(1, limit))
+                rows = (await session.execute(q)).all()
+
+            auths: dict[int, AccountAuth] = {}
+            ok: list = []
+            bad: list[tuple[int, str]] = []
+            for row in rows:
+                out["checked"] += 1
+                if not row.drive_file_id or not row.pikpak_file_id:
+                    bad.append((row.id, "缺少 Drive 或 PikPak 檔案 id"))
+                    continue
+                try:
+                    if row.account_id not in auths:
+                        auths[row.account_id] = await gdrive_accounts.credentials(row.account_id)
+                    meta = await gdrive_client.get_file(auths[row.account_id], row.drive_file_id)
+                except GDriveError as exc:
+                    if exc.status == 404:
+                        bad.append((row.id, "Drive 上找不到檔案"))
+                    else:
+                        out["errors"] += 1  # transient — stays pending for the next sweep
+                        logger.warning("verify drive copy of transfer %s failed: %s", row.id, exc)
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    out["errors"] += 1
+                    logger.warning("verify drive copy of transfer %s failed: %s", row.id, exc)
+                    continue
+                problem = drive_copy_problem(meta, int(row.pikpak_size or 0))
+                if problem:
+                    bad.append((row.id, problem))
+                else:
+                    ok.append(row)
+            out["verified"] = len(ok)
+            out["verified_bytes"] = sum(int(r.pikpak_size or 0) for r in ok)
+            out["verify_failed"] = len(bad)
+            if dry_run:
+                return out
+
+            for rid, problem in bad:
+                logger.warning("gdrive transfer %s: PikPak source kept — %s", rid, problem)
+                await self._set_source(
+                    [rid], "verify_failed", message=f"完成(PikPak 原檔保留:{problem})"
+                )
+
+            trashed: list = []
+            for i in range(0, len(ok), 100):
+                chunk = ok[i : i + 100]
+                try:
+                    await pikpak_service.trash_files([r.pikpak_file_id for r in chunk])
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("PikPak trash of %d verified files failed: %s", len(chunk), exc)
+                    out["trash_failed"] += len(chunk)
+                    await self._set_source([r.id for r in chunk], "trash_failed")
+                    continue
+                await self._set_source(
+                    [r.id for r in chunk], "trashed", message="完成,PikPak 原檔已丟垃圾桶"
+                )
+                trashed.extend(chunk)
+            out["trashed"] = len(trashed)
+            out["trashed_bytes"] = sum(int(r.pikpak_size or 0) for r in trashed)
+            if not trashed:
+                return out
+
+            gone = {r.pikpak_file_id for r in trashed}
+            leaves = {r.source_leaf_id for r in trashed if r.source_leaf_id and r.source_leaf_id not in gone}
+            for leaf in sorted(leaves):
+                try:
+                    if await self._leaf_is_empty(leaf):
+                        await pikpak_service.trash_files([leaf])
+                        gone.add(leaf)
+                        out["leaves_trashed"] += 1
+                except Exception as exc:  # noqa: BLE001 — an empty folder left behind is harmless
+                    logger.warning("PikPak trash of emptied leaf %s failed: %s", leaf, exc)
+            await self._after_source_trash(sorted({r.code for r in trashed if r.code}), gone)
+        return out
+
+    async def _set_source(self, rids: list[int], state: str, *, message: str | None = None) -> None:
+        values: dict = {"source_state": state}
+        if message is not None:
+            values["message"] = message
+        async with SessionLocal() as session:
+            await session.execute(
+                update(GDriveTransfer).where(GDriveTransfer.id.in_(rids)).values(**values)
+            )
+            await session.commit()
+
+    async def _leaf_is_empty(self, leaf_id: str) -> bool:
+        """A code-level leaf folder may go only when (a) every transfer row
+        under it — across ALL jobs — has its source trashed, and (b) a
+        fresh, complete PikPak listing shows no other non-empty file (a
+        file nobody moved, e.g. a part that landed after the scan)."""
+        async with SessionLocal() as session:
+            states = (
+                await session.execute(
+                    select(GDriveTransfer.source_state, GDriveTransfer.pikpak_file_id).where(
+                        GDriveTransfer.source_leaf_id == leaf_id
+                    )
+                )
+            ).all()
+        if not states or any(st != "trashed" for st, _ in states):
+            return False
+        # PikPak listings lag a fresh trash — ignore what we just trashed.
+        trashed_ids = {fid for _, fid in states}
+        return await self._only_trashed_inside(leaf_id, trashed_ids, 0)
+
+    async def _only_trashed_inside(self, folder_id: str, trashed_ids: set[str], depth: int) -> bool:
+        children, partial = await pikpak_service.list_all_files(folder_id)
+        if partial:
+            return False
+        for c in children:
+            if c.kind == "drive#folder":
+                if depth >= _MAX_LEAF_DEPTH:
+                    return False
+                if not await self._only_trashed_inside(c.id, trashed_ids, depth + 1):
+                    return False
+            elif (c.size or 0) > 0 and c.id not in trashed_ids:
+                return False
+        return True
+
+    async def _after_source_trash(self, codes: list[str], gone: set[str]) -> None:
         try:
-            await presence_index.refresh_codes(codes, exclude_ids=set(leaf_ids))
+            await presence_index.refresh_codes(codes, exclude_ids=gone)
         except Exception as exc:  # noqa: BLE001
             logger.warning("presence refresh after gdrive move failed: %s", exc)
             presence_index.invalidate()
@@ -885,7 +1126,6 @@ class GDriveTransferQueue:
             missing_svc.invalidate_result_caches()
         except Exception as exc:  # noqa: BLE001
             logger.warning("missing cache invalidate after gdrive move failed: %s", exc)
-        return True
 
     # ---------- caller actions ----------
 

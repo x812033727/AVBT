@@ -163,6 +163,10 @@ _MIGRATION_DDL = (
     "ALTER TABLE gdrive_job ADD COLUMN codes TEXT DEFAULT ''",
     "ALTER TABLE gdrive_job ADD COLUMN origin VARCHAR(16) DEFAULT 'manual'",
     "ALTER TABLE gdrive_location ADD COLUMN listing_kind VARCHAR(16) DEFAULT 'studio'",
+    # Per-file PikPak source cleanup after a verified Drive upload.
+    "ALTER TABLE gdrive_transfer ADD COLUMN source_state VARCHAR(16) DEFAULT ''",
+    "CREATE INDEX IF NOT EXISTS ix_gdrive_transfer_source_state "
+    "ON gdrive_transfer(source_state)",
 )
 
 

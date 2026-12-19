@@ -330,6 +330,12 @@ class Settings(BaseSettings):
     gdrive_chunk_mb: int = 32
     gdrive_transfer_max_attempts: int = 5
     gdrive_transfer_retry_base_seconds: int = 120
+    # 搬移時「刪除 PikPak 原檔」是逐檔進行:每個檔案傳完,先到 Drive 重新查一次
+    # (存在、不在垃圾桶、大小與 PikPak 相同)才把那個原檔丟 PikPak 垃圾桶。
+    # 背景清掃每 N 分鐘補刪「已完成但原檔還在」的檔案(含上線前就傳完的、
+    # 先前刪除失敗的);0 = 關閉自動清掃(仍可在 API 手動預覽/執行)。
+    gdrive_source_sweep_minutes: int = 15
+    gdrive_source_sweep_batch: int = 100
     # Google 每帳號每日上傳上限 750 GB;留一點餘裕。
     gdrive_account_daily_limit_gb: float = 740.0
     # 「每日」流量預算與允許時段用的時區。

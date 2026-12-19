@@ -150,6 +150,8 @@ class FakeDrive:
         self.sessions = 0
         self.public: list[str] = []
         self.range_requests: list[str] = []
+        self.files: dict[str, dict] = {}
+        self.get_calls: list[str] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
             rng = request.headers.get("Range")
@@ -190,6 +192,14 @@ class FakeDrive:
     async def trash(self, auth, file_id):
         pass
 
+    async def get_file(self, auth, file_id):
+        self.get_calls.append(file_id)
+        if file_id in self.files:
+            return self.files[file_id]
+        if file_id == "F1" and len(self.received) == len(self.source):
+            return {"id": "F1", "size": str(len(self.source)), "trashed": False}
+        raise gdrive.GDriveError("查詢檔案失敗: HTTP 404", 404)
+
 
 @pytest.fixture()
 async def env(tmp_path, monkeypatch):
@@ -219,9 +229,15 @@ async def env(tmp_path, monkeypatch):
     async def refresh_codes(codes, **kw):
         return 0
 
+    leaf_children: dict[str, list] = {}
+
+    async def list_all_files(folder_id, **kw):
+        return list(leaf_children.get(folder_id, [])), False
+
     monkeypatch.setattr(gt.pikpak_service, "file_links", file_links)
     monkeypatch.setattr(gt.pikpak_service, "trash_files", trash_files)
     monkeypatch.setattr(gt.presence_index, "refresh_codes", refresh_codes)
+    monkeypatch.setattr(gt.pikpak_service, "list_all_files", list_all_files)
     sent: list[tuple[str, str]] = []
     monkeypatch.setattr(
         gt.webhook_queue, "enqueue_nowait", lambda msg, event="": sent.append((event, msg))
@@ -258,7 +274,8 @@ async def env(tmp_path, monkeypatch):
         ids = SimpleNamespace(account=acc.id, job=job.id, transfer=tr.id)
 
     yield SimpleNamespace(
-        maker=maker, fake=fake, source=source, trashed=trashed, sent=sent, ids=ids
+        maker=maker, fake=fake, source=source, trashed=trashed, sent=sent, ids=ids,
+        leaf_children=leaf_children,
     )
     await fake.http().aclose()
     await engine.dispose()
@@ -282,7 +299,10 @@ async def test_full_upload_moves_and_trashes_source(env):
         acc = await s.get(GDriveAccount, env.ids.account)
     assert tr.status == "done" and tr.drive_file_id == "F1"
     assert job.status == "done" and job.source_state == "trashed"
-    assert env.trashed == [["leaf1"]]
+    # The verified file goes first, then its now-empty code folder.
+    assert env.trashed == [["pf1"], ["leaf1"]]
+    assert tr.source_state == "trashed"
+    assert env.fake.get_calls == ["F1"]
     assert len(locs) == 1 and locs[0].code == "SSIS-001" and locs[0].is_video
     assert locs[0].path == "AVBT/製作商/S1/未分類/SSIS-001/SSIS-001.mp4"
     assert env.fake.public == ["F1"]
@@ -318,7 +338,7 @@ async def test_budget_pauses_midway_then_resumes_from_offset(env):
     assert env.fake.range_requests[-1] == f"bytes={3 * MiB}-"
     async with env.maker() as s:
         job = await s.get(GDriveJob, env.ids.job)
-    assert job.status == "done" and env.trashed == [["leaf1"]]
+    assert job.status == "done" and env.trashed == [["pf1"], ["leaf1"]]
 
 
 async def test_failure_keeps_source_and_marks_partial(env, monkeypatch):
@@ -450,3 +470,168 @@ def test_login_cooldown_raises_typed_error_with_remaining():
         svc._raise_if_login_blocked(explicit=False)
     assert isinstance(ei.value, PikPakError)
     assert 0 < ei.value.remaining <= 1800
+
+
+# ---------------------------------------------------------------------------
+# per-file source cleanup: trash a PikPak file only after its Drive copy
+# is re-fetched and verified
+
+
+def test_drive_copy_problem():
+    ok = {"id": "F", "size": "10", "trashed": False}
+    assert gt.drive_copy_problem(ok, 10) is None
+    assert gt.drive_copy_problem(None, 10)
+    assert gt.drive_copy_problem({}, 10)
+    assert gt.drive_copy_problem({**ok, "trashed": True}, 10)
+    assert gt.drive_copy_problem({**ok, "size": "9"}, 10)
+    assert gt.drive_copy_problem({"id": "F", "trashed": False}, 10)  # size unknown ≠ verified
+    assert gt.drive_copy_problem({**ok, "size": "0"}, 0)
+    assert gt.drive_copy_problem({**ok, "size": "x"}, 10)
+
+
+async def _add_done(env, *, rid_file="pf2", drive_id="D2", size=100, leaf="leaf2", job_id=None,
+                    state="", status="done", code="SSIS-002"):
+    async with env.maker() as s:
+        tr = GDriveTransfer(
+            job_id=job_id or env.ids.job, account_id=env.ids.account, code=code,
+            pikpak_file_id=rid_file, pikpak_name=f"{rid_file}.mp4", pikpak_size=size,
+            pikpak_path=f"AVBT/x/{code}/{rid_file}.mp4", source_leaf_id=leaf,
+            drive_file_id=drive_id if status == "done" else "", status=status,
+            source_state=state,
+        )
+        s.add(tr)
+        await s.commit()
+        return tr.id
+
+
+async def _state(env, rid):
+    async with env.maker() as s:
+        return (await s.get(GDriveTransfer, rid)).source_state
+
+
+@pytest.mark.parametrize(
+    "meta",
+    [
+        {"id": "D2", "size": "99", "trashed": False},   # wrong size
+        {"id": "D2", "size": "100", "trashed": True},   # trashed on Drive
+        {"id": "D2", "trashed": False},                  # no size reported
+        None,                                            # 404 on Drive
+    ],
+)
+async def test_sweep_never_trashes_unverified_copy(env, meta):
+    rid = await _add_done(env)
+    if meta is not None:
+        env.fake.files["D2"] = meta
+    res = await gt.GDriveTransferQueue().trash_done_sources()
+    assert env.trashed == []
+    assert res["verify_failed"] == 1 and res["trashed"] == 0
+    assert await _state(env, rid) == "verify_failed"
+    # verify_failed is final: a later sweep doesn't reconsider it.
+    env.fake.files["D2"] = {"id": "D2", "size": "100", "trashed": False}
+    await gt.GDriveTransferQueue().trash_done_sources()
+    assert env.trashed == []
+
+
+async def test_sweep_backfills_previously_done_files(env):
+    # Rows that finished before per-file cleanup existed (state '') are
+    # picked up by the sweep; the dry run reports without touching anything.
+    a = await _add_done(env, rid_file="pf2", drive_id="D2", leaf="leaf2")
+    b = await _add_done(env, rid_file="pf3", drive_id="D3", leaf="leaf3", code="SSIS-003")
+    env.fake.files["D2"] = {"id": "D2", "size": "100", "trashed": False}
+    env.fake.files["D3"] = {"id": "D3", "size": "100", "trashed": False}
+    q = gt.GDriveTransferQueue()
+    dry = await q.trash_done_sources(dry_run=True)
+    assert dry["verified"] == 2 and dry["verified_bytes"] == 200 and env.trashed == []
+    assert await _state(env, a) == ""
+    res = await q.trash_done_sources()
+    assert res["trashed"] == 2 and res["leaves_trashed"] == 2
+    assert env.trashed[0] == ["pf2", "pf3"]
+    assert sorted(env.trashed[1:]) == [["leaf2"], ["leaf3"]]
+    assert await _state(env, a) == await _state(env, b) == "trashed"
+    # Re-running never sends the same file to PikPak again.
+    await q.trash_done_sources()
+    assert len(env.trashed) == 3
+
+
+async def test_sweep_skips_jobs_without_delete_source(env):
+    async with env.maker() as s:
+        job = GDriveJob(studio_id="s2", studio_name="S2", account_id=env.ids.account,
+                        status="transferring", delete_source=False, source_state="keep")
+        s.add(job)
+        await s.commit()
+        jid = job.id
+    rid = await _add_done(env, job_id=jid)
+    env.fake.files["D2"] = {"id": "D2", "size": "100", "trashed": False}
+    await gt.GDriveTransferQueue().trash_done_sources()
+    assert env.trashed == [] and await _state(env, rid) == ""
+
+
+async def test_leaf_kept_while_another_file_under_it_is_unfinished(env):
+    # Two files under one code folder, the second still pending in ANOTHER
+    # job: only the verified file goes; the folder stays.
+    async with env.maker() as s:
+        job = GDriveJob(studio_id="s3", studio_name="S3", account_id=env.ids.account,
+                        status="transferring", delete_source=True, source_state="pending")
+        s.add(job)
+        await s.commit()
+        other = job.id
+    await _add_done(env, rid_file="pf2", drive_id="D2", leaf="leafX")
+    await _add_done(env, rid_file="pf4", leaf="leafX", job_id=other, status="pending")
+    env.fake.files["D2"] = {"id": "D2", "size": "100", "trashed": False}
+    await gt.GDriveTransferQueue().trash_done_sources()
+    assert env.trashed == [["pf2"]]
+
+
+async def test_leaf_kept_when_pikpak_shows_an_unmoved_file(env):
+    await _add_done(env, rid_file="pf2", drive_id="D2", leaf="leafY")
+    env.fake.files["D2"] = {"id": "D2", "size": "100", "trashed": False}
+    # pf2 still listed (PikPak lags a fresh trash) is fine; pf9 was never moved.
+    env.leaf_children["leafY"] = [
+        SimpleNamespace(id="pf2", kind="drive#file", size=100, name="a.mp4"),
+        SimpleNamespace(id="pf9", kind="drive#file", size=5, name="b.mp4"),
+    ]
+    await gt.GDriveTransferQueue().trash_done_sources()
+    assert env.trashed == [["pf2"]]
+
+
+async def test_trash_failure_keeps_row_done_and_is_retried(env, monkeypatch):
+    calls = {"n": 0}
+
+    async def flaky(ids):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("pikpak down")
+        env.trashed.append(list(ids))
+        return {}
+
+    monkeypatch.setattr(gt.pikpak_service, "trash_files", flaky)
+    q = gt.GDriveTransferQueue()
+    await _run(q, env.ids.transfer)
+    async with env.maker() as s:
+        tr = await s.get(GDriveTransfer, env.ids.transfer)
+        job = await s.get(GDriveJob, env.ids.job)
+    # Upload stays done (no re-upload); job end retried the trash itself.
+    assert tr.status == "done" and env.fake.sessions == 1
+    assert tr.source_state == "trashed" and job.source_state == "trashed"
+    assert env.trashed[0] == ["pf1"]
+
+
+async def test_job_end_reports_unverified_files(env):
+    q = gt.GDriveTransferQueue()
+    env.fake.files["F1"] = {"id": "F1", "size": "1", "trashed": False}  # Drive lies about size
+    await _run(q, env.ids.transfer)
+    async with env.maker() as s:
+        tr = await s.get(GDriveTransfer, env.ids.transfer)
+        job = await s.get(GDriveJob, env.ids.job)
+    assert tr.status == "done" and tr.source_state == "verify_failed"
+    assert job.status == "done" and job.source_state == "trash_failed"
+    assert env.trashed == []
+    assert env.sent[-1][0] == "gdrive_done" and "刪除失敗" in env.sent[-1][1]
+
+
+async def test_sweep_waits_out_pikpak_login_cooldown(env, monkeypatch):
+    await _add_done(env)
+    env.fake.files["D2"] = {"id": "D2", "size": "100", "trashed": False}
+    monkeypatch.setattr(gt, "pikpak_unavailable", lambda: ("冷卻中", 60.0))
+    res = await gt.GDriveTransferQueue().trash_done_sources()
+    assert res["skipped"] and env.trashed == [] and env.fake.get_calls == []

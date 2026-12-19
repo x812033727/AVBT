@@ -347,8 +347,10 @@ class GDriveJob(Base):
     States: ``scanning`` → ``transferring`` → ``done`` | ``partial``
     (some files failed; source kept) | ``cancelled`` | ``error`` (scan
     failed). ``source_state``: ``keep`` (delete_source off) → ``pending``
-    → ``trashed`` | ``trash_failed``. The PikPak source is trashed only
-    when EVERY file of the job is done and size-verified."""
+    → ``trashed`` | ``trash_failed``. Each PikPak file is trashed as soon
+    as its own upload is done AND re-verified on Drive (see
+    ``GDriveTransfer.source_state``); the job is ``trashed`` once every
+    file of it is."""
 
     __tablename__ = "gdrive_job"
 
@@ -417,6 +419,11 @@ class GDriveTransfer(Base):
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
     )
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Per-file PikPak source cleanup (only for ``done`` rows of a
+    # delete_source job): ``''`` (not yet) → ``trashed`` | ``trash_failed``
+    # (PikPak call failed, retried by the sweep) | ``verify_failed`` (the
+    # Drive copy is missing / trashed / wrong size — source kept for good).
+    source_state: Mapped[str] = mapped_column(String(16), index=True, default="")
 
 
 class GDriveLocation(Base):

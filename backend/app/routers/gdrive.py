@@ -454,6 +454,20 @@ async def trash_job_source(job_id: int):
     return {"ok": True}
 
 
+@router.get("/source-sweep/preview")
+async def source_sweep_preview(limit: int = Query(5000, ge=1, le=20000)):
+    """Dry run: how many done files would have their PikPak source trashed
+    right now (Drive copy re-fetched and verified). Touches nothing."""
+    return await gdrive_transfer_queue.trash_done_sources(limit=limit, dry_run=True)
+
+
+@router.post("/source-sweep")
+async def source_sweep(limit: int = Query(100, ge=1, le=2000)):
+    """Trash the PikPak source of up to ``limit`` done files, each only
+    after its Drive copy passes verification."""
+    return await gdrive_transfer_queue.trash_done_sources(limit=limit)
+
+
 @router.post("/transfers/{transfer_id}/retry")
 async def retry_transfer(transfer_id: int):
     if not await gdrive_transfer_queue.retry(transfer_id):

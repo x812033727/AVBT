@@ -12,7 +12,7 @@ with a password re-login, which inside PikPak's login throttle became a
 import pytest
 
 import app.services.pikpak as pikpak_mod
-from app.services.pikpak import PikPakService
+from app.services.pikpak import PikPakLoginBlocked, PikPakService
 
 CAPTCHA_MSG = "Verification code is invalid"
 
@@ -125,3 +125,38 @@ async def test_login_persists_token_the_library_leaves_on_the_client(service):
     restarted = PikPakService()
     await restarted._ensure()
     assert FakePikPakApi.login_calls == 0
+
+
+async def test_rejection_surviving_relogin_arms_cooldown(service):
+    """If a fresh login is rejected the same way, re-logging in again is
+    pointless and only walks into PikPak's login throttle (2026-12-22:
+    the Drive worker re-logged in once per row, 22 logins in 34 s). The
+    service must arm the login cooldown so the next caller does not log
+    in again."""
+    await service._ensure()
+
+    async def op(c):
+        raise RuntimeError(CAPTCHA_MSG)
+
+    with pytest.raises(RuntimeError):
+        await service._call(op)
+    assert FakePikPakApi.login_calls == 2  # initial + the one relogin
+    assert service.status()["login_cooldown_seconds"] > 0
+
+    # Next caller hits the same rejection: no further password login.
+    with pytest.raises(PikPakLoginBlocked):
+        await service._call(op)
+    assert FakePikPakApi.login_calls == 2
+
+
+async def test_relogin_that_works_leaves_no_cooldown(service):
+    await service._ensure()
+    first = service._client
+
+    async def op(c):
+        if c is first:
+            raise RuntimeError(CAPTCHA_MSG)
+        return "ok"
+
+    assert await service._call(op) == "ok"
+    assert service.status()["login_cooldown_seconds"] == 0

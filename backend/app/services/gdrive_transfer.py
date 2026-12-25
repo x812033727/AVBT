@@ -100,6 +100,21 @@ def is_traffic_exhausted(exc: BaseException | str) -> bool:
     return all(m in text for m in _TRAFFIC_EXHAUSTED_MARKERS)
 
 
+# PikPak refusing the captcha on the download-link lookup
+# (``get_download_url`` is the only captcha-gated call). When it is
+# account-level risk control the refusal survives fresh logins: on
+# 2026-12-22 and again on 12-25 every row failed this way, and since the
+# PikPak client answers it with a password re-login, each row cost one
+# login and the account hit "operation too frequent" within ~5 files.
+# Treat it as account-wide like spent traffic: hold the whole queue and
+# let one row probe after the hold.
+_LINK_CAPTCHA_MARKER = "verification code is invalid"
+
+
+def is_link_captcha_rejected(exc: BaseException | str) -> bool:
+    return _LINK_CAPTCHA_MARKER in str(exc).lower()
+
+
 class Paused(Exception):  # noqa: N818 — control flow, not an error
     """Upload stopped at a chunk boundary; row goes back to pending."""
 
@@ -852,8 +867,9 @@ class GDriveTransferQueue:
     async def _park_if_account_wide(self, rid: int, exc: BaseException) -> bool:
         """Park (no attempt counted) when the failure is PikPak-account-wide.
 
-        Two cases reach here as plain errors rather than typed ones:
-        download traffic spent, and a login cooldown that *began* during
+        Three cases reach here as plain errors rather than typed ones:
+        download traffic spent, the download-link captcha refused, and a
+        login cooldown that *began* during
         this very call (the row that triggered the failed re-login gets the
         raw PikPak error, not PikPakLoginBlocked). Neither is the file's
         fault, so neither may eat its retries. Returns True when parked.
@@ -867,6 +883,20 @@ class GDriveTransferQueue:
                 )
             self._traffic_hold_until = time.monotonic() + hold
             await self._park(rid, "PikPak 下載流量已用盡,流量重置後自動繼續", hold)
+            return True
+        if is_link_captcha_rejected(exc):
+            hold = float(max(60, settings.gdrive_link_captcha_hold_seconds))
+            if self.traffic_hold_seconds() <= 0:
+                logger.warning(
+                    "PikPak rejected the download-link captcha; holding the Drive queue %.0f min",
+                    hold / 60,
+                )
+            self._traffic_hold_until = time.monotonic() + hold
+            await self._park(
+                rid,
+                f"PikPak 拒絕下載連結驗證碼(風控),約 {hold / 3600:.1f} 小時後自動再試",
+                hold,
+            )
             return True
         blocked = pikpak_unavailable()
         if blocked is not None:

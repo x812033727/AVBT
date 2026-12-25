@@ -677,6 +677,43 @@ async def test_traffic_exhausted_parks_and_holds_queue(env, monkeypatch, wrap):
     assert (await q.status())["traffic_hold_seconds"] > 7000
 
 
+def test_is_link_captcha_rejected_matches_only_the_captcha_error():
+    assert gt.is_link_captcha_rejected(Exception("Verification code is invalid"))
+    assert gt.is_link_captcha_rejected("PikPak 錯誤: verification code is invalid")
+    assert not gt.is_link_captcha_rejected(Exception(_TRAFFIC_ERR))
+    assert not gt.is_link_captcha_rejected(Exception("File or folder is not found"))
+
+
+@pytest.mark.parametrize("wrap", [False, True])
+async def test_link_captcha_rejection_parks_and_holds_queue(env, monkeypatch, wrap):
+    # 2026-12-22 / 12-25: PikPak kept rejecting the download-link captcha
+    # even after fresh logins; per-row retries each cost a password
+    # re-login and the account hit the login throttle within ~5 files.
+    from app.services.pikpak import PikPakError
+
+    calls = []
+
+    async def rejected(fid):
+        calls.append(fid)
+        msg = "Verification code is invalid"
+        raise (PikPakError(msg) if wrap else Exception(msg))
+
+    monkeypatch.setattr(gt.pikpak_service, "file_links", rejected)
+    monkeypatch.setattr(gt.pikpak_service, "status", lambda: {"login_cooldown_seconds": 0})
+    monkeypatch.setattr(settings, "gdrive_transfer_max_attempts", 1)
+    monkeypatch.setattr(settings, "gdrive_link_captcha_hold_seconds", 5400)
+    q = gt.GDriveTransferQueue()
+    await _run(q, env.ids.transfer)
+
+    async with env.maker() as s:
+        tr = await s.get(GDriveTransfer, env.ids.transfer)
+    assert tr.status == "pending" and tr.attempts == 0
+    assert "驗證碼" in tr.message
+    assert 5300 < (tr.next_retry_at - datetime.utcnow()).total_seconds() <= 5400
+    assert 5300 < q.traffic_hold_seconds() <= 5400  # whole queue holds
+    assert len(calls) == 1 and env.sent == []
+
+
 async def test_explicit_retry_clears_traffic_hold(env, monkeypatch):
     q = gt.GDriveTransferQueue()
     q._traffic_hold_until = gt.time.monotonic() + 3600

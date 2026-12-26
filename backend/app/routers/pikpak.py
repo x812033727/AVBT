@@ -28,6 +28,7 @@ from ..schemas import (
 from ..services import archiver, episode_finder
 from ..services import container_swap as container_swap_svc
 from ..services import dup_copies as dup_copies_svc
+from ..services import dup_resweep as dup_resweep_svc
 from ..services import folder_twins as folder_twins_svc
 from ..services import multipart as multipart_svc
 from ..services import series_junk as series_junk_svc
@@ -777,6 +778,25 @@ async def purge_series_junk_now(dry_run: bool = True):
     async def gen():
         try:
             async for event in series_junk_svc.purge_series_junk_stream(
+                pikpak_service, dry_run=dry_run
+            ):
+                yield json.dumps(event, ensure_ascii=False) + "\n"
+        except Exception as exc:  # noqa: BLE001
+            yield json.dumps({"type": "error", "message": str(exc)}) + "\n"
+
+    return StreamingResponse(gen(), media_type="application/x-ndjson")
+
+
+@router.post("/dup-resweep")
+async def dup_resweep_endpoint(dry_run: bool = Query(True)):
+    """Re-run finalize's dedup over folders archived before today's rules
+    (multi-file codes only). NDJSON stream; ``dry_run`` (default) lists
+    the copies it would trash and their total size without touching
+    anything. Live runs trash only (recoverable)."""
+
+    async def gen():
+        try:
+            async for event in dup_resweep_svc.sweep_stream(
                 pikpak_service, dry_run=dry_run
             ):
                 yield json.dumps(event, ensure_ascii=False) + "\n"

@@ -702,7 +702,19 @@ class PikPakService:
                     )
                     await self._drop_for_relogin(client)
                     client = await self._ensure()
-                    return await _run(client)
+                    try:
+                        return await _run(client)
+                    except Exception as again:  # noqa: BLE001
+                        if _is_invalid_token_error(again):
+                            # A fresh session is rejected the same way: the
+                            # login did not fix anything (PikPak is demanding
+                            # verification account-wide). Arm the login
+                            # cooldown so the next caller fails fast instead
+                            # of logging in again — 2026-12-22 the Drive
+                            # worker did this per row, 22 password logins in
+                            # 34 s until PikPak throttled the login itself.
+                            self._note_login_failure(again)
+                        raise
                 if _is_too_frequent_error(exc):
                     if attempt < max_retries:
                         self.throttle_backoff_total += 1

@@ -361,3 +361,53 @@ def test_a_different_cut_keeps_its_marker(name):
 
     stem = name.rsplit(".", 1)[0]
     assert _canonical_video_name(name) == stem.upper()
+
+
+# Underscore-separated codes: three disc images landed loose on
+# 2026-12-02 (``EKDV_511.ISO`` / ``NITR_339.iso`` / ``NITR_340.ISO``) and
+# parsed to None, so presence never indexed them, /container-only never
+# listed them and series_junk could never retire them.
+@pytest.mark.parametrize(
+    ("name", "want"),
+    [
+        ("EKDV_511.ISO", "EKDV-511"),
+        ("NITR_339.iso", "NITR-339"),
+        ("NITR_340.ISO", "NITR-340"),
+        ("nitr_339_1.mp4", "NITR-339"),
+        ("259LUXU_1543.mp4", "LUXU-1543"),
+        ("kfa55.com@EKDV_511", "EKDV-511"),
+    ],
+)
+def test_underscore_separated_code_is_parsed(name, want):
+    assert extract_jav_code(name) == want
+    assert extract_jav_code_full(name) == want
+
+
+@pytest.mark.parametrize(
+    ("name", "want"),
+    [
+        # The underscore reading is a FALLBACK: a name the normal scan
+        # already parses must keep its code — a trailing quality tag may
+        # never win last-match as a ghost code.
+        ("SSIS-123_FHD_1080.mp4", "SSIS-123"),
+        ("IPVR-194_1.mp4", "IPVR-194"),
+        ("ABP-123_HD_720.mp4", "ABP-123"),
+        ("SACE022_MP4_1080", "SACE-022"),
+    ],
+)
+def test_underscore_fallback_never_overrides_a_parsed_code(name, want):
+    assert extract_jav_code(name) == want
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "_1080.mp4", "a_12.mp4", "x264_1080", "EKDV_5",
+        # Words joined by underscores throughout are prose, not a code
+        # (live task name; ATOM-012 would be a ghost).
+        "Captain_Atom_012__2012___digital_TheGroup_.cbr",
+    ],
+)
+def test_underscore_fallback_keeps_shape_limits(name):
+    assert extract_jav_code(name) is None
+    assert extract_jav_code_full(name) is None

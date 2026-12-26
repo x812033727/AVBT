@@ -14,7 +14,7 @@ class Svc:
         self._ids = set(ids)
         self.delete_calls = []
 
-    async def list_tasks(self, size=100):
+    async def list_active_tasks(self, size=1000):
         return [SimpleNamespace(id=i) for i in sorted(self._ids)]
 
     async def delete_tasks(self, task_ids, delete_files=False):
@@ -49,3 +49,24 @@ async def test_reports_survivor_as_still_listed(monkeypatch):
     out = await router.delete_tasks(task_ids=["VOx-full-id-1"])
     assert out["deleted"] == []
     assert out["still_listed"] == ["VOx-full-id-1"]
+
+
+async def test_in_flight_task_behind_an_error_flood_reads_deleted(monkeypatch):
+    """Live 2026-12-10: 470 newer ERROR rows filled the plain newest-first
+    page, so a day-old RUNNING task was outside it — its delete read
+    ``not_found`` while the task really went away. The report must use
+    the in-flight-first listing the operator view shows."""
+
+    class FloodSvc(Svc):
+        async def list_tasks(self, size=100, phases=None):
+            # Plain page: nothing but the ERROR flood, the RUNNING task
+            # has sunk below it.
+            return [SimpleNamespace(id=f"VOx-error-{n}") for n in range(size)]
+
+    svc = FloodSvc({"VOx-running-old"})
+    monkeypatch.setattr(router, "pikpak_service", svc)
+
+    out = await router.delete_tasks(task_ids=["VOx-running-old"])
+    assert out["deleted"] == ["VOx-running-old"]
+    assert out["not_found"] == []
+    assert out["still_listed"] == []

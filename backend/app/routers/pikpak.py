@@ -172,11 +172,19 @@ async def delete_tasks(
     task list before/after is the evidence the null isn't: ``deleted``
     ids were listed and are gone, ``not_found`` ids were never listed
     (bad id — or an already-finished task PikPak no longer lists),
-    ``still_listed`` ids survived the call."""
+    ``still_listed`` ids survived the call.
+
+    The before/after listing is the in-flight-first one ``GET /tasks``
+    serves. A plain newest-first page is only as deep as the newest 500
+    tasks: with the drive full it is all "Storage space is not enough"
+    ERROR rows, so a day-old RUNNING task the operator view still shows
+    was outside it and its delete read ``not_found`` although the task
+    was really removed (live 2026-12-10: RCT893AVI, 2026-12-09:
+    PGD-804/806)."""
     try:
-        before = {t.id for t in await pikpak_service.list_tasks(size=500) if t.id}
+        before = {t.id for t in await pikpak_service.list_active_tasks(size=500) if t.id}
         await pikpak_service.delete_tasks(task_ids, delete_files=delete_files)
-        after = {t.id for t in await pikpak_service.list_tasks(size=500) if t.id}
+        after = {t.id for t in await pikpak_service.list_active_tasks(size=500) if t.id}
     except Exception as exc:  # noqa: BLE001
         raise _wrap(exc) from exc
     return {

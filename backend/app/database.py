@@ -233,6 +233,25 @@ async def _backfill_btih() -> None:
                 last_id = row_id
 
 
+async def _reset_traffic_burnt_gdrive_attempts() -> None:
+    """Give queued Drive transfers their retry budget back.
+
+    Before the traffic hold existed (#307) a spent PikPak download allowance
+    was retried row by row, so hundreds of rows were left ``pending`` with up
+    to ``max_attempts - 1`` attempts already burnt on an account-wide
+    condition. Those rows then fail for good on their first ordinary hiccup
+    (2026-12-27: 11 of ~45 rows died on a single "peer closed connection ...
+    received 0 bytes"). Only rows still carrying the traffic message are
+    touched; nothing is requeued and no file is moved."""
+    async with engine.begin() as conn:
+        result = await conn.exec_driver_sql(
+            "UPDATE gdrive_transfer SET attempts = 0 "
+            "WHERE status = 'pending' AND attempts > 0 "
+            "AND lower(message) LIKE '%downstream traffic%exceeded the limit%'"
+        )
+    logger.info("gdrive: reset burnt attempts on %s traffic-failed pending transfer(s)", result.rowcount)
+
+
 async def _cleanup_listing_names() -> None:
     """Strip JavBus' "- <kind> - 影片" suffix from tracked listing names
     captured before clean_listing_name existed."""
@@ -279,6 +298,7 @@ async def init_db() -> None:
     from .services.gdrive_config import import_env_client  # local: avoid cycles
 
     await _run_once("migrated:gdrive_env_client", import_env_client)
+    await _run_once("migrated:gdrive_traffic_attempts_reset", _reset_traffic_burnt_gdrive_attempts)
 
 
 async def get_session() -> AsyncSession:
